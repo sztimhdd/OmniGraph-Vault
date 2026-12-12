@@ -1,0 +1,154 @@
+--- a/scripts/vitax_credit_translation.py
++++ b/scripts/vitax_credit_translation.py
+@@ -59,5 +59,5 @@
+     if ledger["grant_id"] != GRANT_ID:
+         raise ValueError("unknown grant ledger")
+-    blocked, cached_keys, review = [], [], []
++    blocked, cached_keys, review, settled = [], [], [], []
+     freeze = False
+     for key, entry in ledger["entries"].items():
+@@ -74,7 +74,9 @@
+                 and (entry["state"] == "unknown" or entry.get("usable") is True)):
+             cached_keys.append(key_hash)
++            if entry["state"] == "settled" and output_hash:
++                settled.append(key_hash)
+         else:
+             blocked.append(key_hash)
+-    return {"blocked": blocked, "cached": cached_keys, "review": review, "freeze": freeze}
++    return {"blocked": blocked, "cached": cached_keys, "review": review, "freeze": freeze, "settled": settled}
+
+
+@@ -126,4 +128,7 @@
+ def translate(state, pick, complete, environ):
+     prompt = translation_prompt(pick)
++    if pick.get("action") == "recover-settled":
++        # No credentials or dispatch budget if a cached reply disappears between planning and use.
++        return complete(state, task=pick["task"], identity=identity(pick), prompt=prompt, environ={})
+     if pick["task"] == "translate_en":
+         from scripts.vitax_model_route import english
+--- a/scripts/vitax_credit_translation_source.py
++++ b/scripts/vitax_credit_translation_source.py
+@@ -67,4 +67,8 @@
+         for left, right in zip(source_lines, output_lines):
+             if left == right:
++                continue
++            # Restore the entire original block if only full-line comments were translated.
++            # A changed command, directive, fence or number of lines must still fail.
++            if left.startswith("# ") and right.startswith("# ") and re.search(r"[一-鿿]", left):
+                 continue
+             if "\u00a0" not in left:
+@@ -180,4 +184,5 @@
+     grant_cache = set(holds.get("cached", []))
+     grant_review = set(holds.get("review", []))
++    settled = set(holds.get("settled", [])) & grant_cache - grant_review - blocked
+     stats = dict.fromkeys(("source_qualified", "empty_drafts", "native_unknown", "native_cache", "grant_held",
+                            "quarantined", "oversize", "grant_eligible", "grant_recoverable", "native_recoverable",
+@@ -225,4 +230,8 @@
+                     pick.update(action="recover-native", recovered=recovered)
+                     stats["native_recoverable"] += 1
++                elif quarantine and len(body) <= MAX_CHARS and sha(identity(pick)) in settled:
++                    # A native failure stops new spending but does not invalidate a settled same-revision draft.
++                    stats["grant_recoverable"] += 1
++                    pick["action"] = "recover-settled"
+                 elif paid or any((source, record, rev[-12:], kind) in caches for kind in (task, None)):
+                     stats["native_cache"] += 1
+--- a/scripts/backfill_missing_images.py
++++ b/scripts/backfill_missing_images.py
+@@ -24,5 +24,5 @@
+ from pathlib import Path
+ from tempfile import TemporaryDirectory
+-from urllib.parse import urlsplit
++from urllib.parse import parse_qs, urlsplit
+
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+@@ -105,5 +105,12 @@
+
+
+-def plan_for(urls, *, base_dir, db_path, base_url: str = _DEFAULT_IMAGE_BASE_URL) -> list[dict]:
++def _wechat_svg(url):
++    # The raster downloader deliberately skips SVG. Keep the source link intact.
++    if not url.startswith("https://mmbiz.qpic.cn/mmbiz_svg/"):
++        return False
++    return parse_qs(urlsplit(url).query).get("wx_fmt") == ["svg"]
++
++
++def plan_for(urls, *, base_dir, db_path, base_url: str = _DEFAULT_IMAGE_BASE_URL, excluded_svg=None) -> list[dict]:
+     """Entries for exactly these article URLs; never walks the whole images tree.
+
+@@ -128,4 +135,8 @@
+                 continue
+             remote = list(dict.fromkeys(url for body in row for url in _remote_image_urls(body or "", base_url)))
++            skipped = {url for url in remote if _wechat_svg(url)}
++            if excluded_svg is not None:
++                excluded_svg.update(skipped)
++            remote = [url for url in remote if url not in skipped]
+             if not remote:
+                 continue
+--- a/scripts/export_vitax_library.py
++++ b/scripts/export_vitax_library.py
+@@ -39,5 +39,6 @@
+             if not {'id','title','url','body'} <= columns:
+                 raise ValueError('source article schema is incomplete')
+-            fields = (*FIELDS, captured)
++            # WeChat source updates do not establish original publication.
++            fields = (*FIELDS, captured, 'update_time') if table == 'articles' else (*FIELDS, captured)
+             declarations = ','.join(f'{f} '+('INTEGER PRIMARY KEY' if f=='id' else 'TEXT') for f in fields)
+             outgoing.execute(f'CREATE TABLE {table} ({declarations})')
+--- a/scripts/publish_vitax_release.py
++++ b/scripts/publish_vitax_release.py
+@@ -139,4 +139,7 @@
+    code_hash.update(path.relative_to(code).as_posix().encode()+b'\0'+hashlib.sha256(path.read_bytes()).digest())
+  deployment+='-'+code_hash.hexdigest()[:16]
++if (code/'vitax/desk/catalog.py').is_file() and manifest.get('digest'):
++ import subprocess
++ subprocess.run([str(root/'venv/bin/python'),'-B','-m','vitax.desk.catalog'],cwd=code,check=True,timeout=240)
+ final=root/'releases'/deployment
+ if final.exists():
+@@ -179,5 +182,10 @@
+    status=read('/digest/status.json')
+    if status.get('input_id')!=sys.argv[2]:raise SystemExit('digest edition mismatch')
+-   for uri in ['/', '/digest/']+(['/digest/'+status['latest']+'/'] if status.get('latest') else []):
++   if len(sys.argv)>3 and sys.argv[3]=='desk':
++    daily=read('/desk/today')
++    if not daily.get('total'): raise SystemExit('empty reading index')
++    with urllib.request.urlopen('http://127.0.0.1:8788/',timeout=4) as response:
++     if b'/desk/desk.js' not in response.read(): raise SystemExit('desk home missing')
++   for uri in ['/digest/']+(['/digest/'+status['latest']+'/'] if status.get('latest') else []):
+     with urllib.request.urlopen('http://127.0.0.1:8788'+uri,timeout=4) as response:
+      if b'id="edition-data"' not in response.read():raise SystemExit('digest reader missing')
+@@ -264,4 +272,6 @@
+             _ssh(host, f"systemctl restart {service}")
+             arguments = [release, edition["input_id"]] if edition else [release]
++            if edition and (package / "code/vitax/desk/catalog.py").is_file():
++                arguments.append("desk")
+             _ssh_python(host, _REMOTE_SMOKE, arguments)
+         except Exception as exc:
+--- a/scripts/refresh_vitax_local.py
++++ b/scripts/refresh_vitax_local.py
+@@ -1721,5 +1721,6 @@
+     base = images._base_dir()
+     urls = history_image_urls(database)
+-    need = lambda: images.plan_for(urls, base_dir=base, db_path=str(database))
++    excluded_svg = set()
++    need = lambda: images.plan_for(urls, base_dir=base, db_path=str(database), excluded_svg=excluded_svg)
+     entries = need()
+     eligible = [entry for entry in entries if entry['hash'] not in skip]
+@@ -1747,5 +1748,5 @@
+     return {'planned':len(attempted),'repaired':repaired,'partial':partial,'changed':changed,'db_rows':db_rows,
+             'backlog':len(entries),'remaining':len(remaining),'untried':len(eligible) - len(attempted),
+-            'stalled':sorted(stalled)}
++            'stalled':sorted(stalled), 'unsupported_svg':len(excluded_svg)}
+
+
+--- a/vitax/production.py
++++ b/vitax/production.py
+@@ -324,4 +324,9 @@
+     if set(proposal) == {"type", "content"} and proposal["type"] == "json_object" and isinstance(proposal["content"], Mapping):
+         proposal = proposal["content"]
++    if stage == "wiki" and set(proposal) == {"知识"}:
++        entries = proposal["知识"]
++        if (isinstance(entries, list) and len(entries) == 1 and isinstance(entries[0], Mapping)
++                and set(entries[0]) == {"标题", "正文"}):
++            proposal = {"knowledge": [{"title": entries[0]["标题"], "body": entries[0]["正文"]}]}
+     if "knowledge" not in proposal and {"title", "body"} <= set(proposal):
+         proposal = {"knowledge": [proposal]}
